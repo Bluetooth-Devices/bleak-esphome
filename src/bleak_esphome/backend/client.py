@@ -955,10 +955,13 @@ class ESPHomeClient(BaseBleakClient):
             # reset
             cccd_descriptor = characteristic.get_descriptor(CCCD_UUID)
             if not cccd_descriptor:
-                raise BleakError(
-                    f"{self._description}: Characteristic {characteristic.uuid} "
-                    "does not have a characteristic client config descriptor."
+                _LOGGER.debug(
+                    "%s: Characteristic %s does not have a characteristic client "
+                    "config descriptor; skipping CCCD write",
+                    self._description,
+                    characteristic.uuid,
                 )
+                return
 
             _LOGGER.debug(
                 "%s: Writing to CCD descriptor %s for notifications with properties=%s",
