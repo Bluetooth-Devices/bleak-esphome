@@ -92,6 +92,7 @@ That bitmask drives every subsequent decision:
   raise `NotImplementedError` rather than silently no-oping.
 - `CACHE_CLEARING` — required for {ref}`usage`'s `clear_cache()` extension.
 - `CONNECTION_PARAMS_SETTING` — required for `set_connection_params()`.
+- `RSSI_READING` — required for `get_rssi()`. If unset, it returns `None`.
 
 The proxy-side `BluetoothProxyFeature` enum also defines `PASSIVE_SCAN`, but no
 host-side code path in this library currently checks it — passive scanning is
