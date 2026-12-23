@@ -314,6 +314,16 @@ await client.set_connection_params(
 )
 ```
 
+### get_rssi
+
+```python
+async def get_rssi(self) -> int | None
+```
+
+Returns the signal strength of the open connection in dBm, as measured by the proxy. Most peripherals stop advertising while connected, so the RSSI from advertisements is not updated during a connection.
+
+Returns `None` if the controller has no reading, or if the ESPHome firmware does not set the `RSSI_READING` feature flag.
+
 ## Feature Flag Reference
 
 The proxy firmware advertises a `BluetoothProxyFeature` bitmask through

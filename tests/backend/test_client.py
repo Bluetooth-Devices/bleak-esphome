@@ -85,6 +85,7 @@ def test_api_error_decorated_methods_preserve_metadata() -> None:
         "unpair",
         "clear_cache",
         "set_connection_params",
+        "get_rssi",
         "read_gatt_char",
         "write_gatt_char",
         "start_notify",
@@ -2120,6 +2121,42 @@ async def test_set_connection_params_not_connected(
     with pytest.raises(BleakError) as exc_info:
         await esphome_client.set_connection_params(800, 800, 0, 300)
     assert "is not connected" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reading", "expected"), [(-72, -72), (127, None)])
+async def test_get_rssi(
+    connected_client: ESPHomeClient, reading: int, expected: int | None
+) -> None:
+    """Test that get_rssi maps the controller's 'no reading' value to None."""
+    connected_client._feature_flags |= BluetoothProxyFeature.RSSI_READING.value
+
+    with patch.object(
+        connected_client._client, "bluetooth_device_read_rssi", return_value=reading
+    ) as mock_read_rssi:
+        assert await connected_client.get_rssi() == expected
+
+    mock_read_rssi.assert_called_once_with(connected_client._address_as_int)
+
+
+@pytest.mark.asyncio
+async def test_get_rssi_not_supported(connected_client: ESPHomeClient) -> None:
+    """Test that get_rssi returns None without a request when flag is not set."""
+    with patch.object(
+        connected_client._client, "bluetooth_device_read_rssi"
+    ) as mock_read_rssi:
+        assert await connected_client.get_rssi() is None
+
+    mock_read_rssi.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_get_rssi_not_connected(esphome_client: ESPHomeClient) -> None:
+    """Test that get_rssi raises BleakError when not connected."""
+    esphome_client._feature_flags |= BluetoothProxyFeature.RSSI_READING.value
+
+    with pytest.raises(BleakError, match="is not connected"):
+        await esphome_client.get_rssi()
 
 
 @pytest.mark.asyncio

@@ -72,6 +72,9 @@ CCCD_INDICATE_BYTES = b"\x02\x00"
 
 DEFAULT_MAX_WRITE_WITHOUT_RESPONSE = DEFAULT_MTU - GATT_HEADER_SIZE
 
+# Reported by the controller when it has no RSSI for the connection
+RSSI_NOT_AVAILABLE = 127
+
 _LOGGER = logging.getLogger(__name__)
 
 _ESPHomeClient = TypeVar("_ESPHomeClient", bound="ESPHomeClient")
@@ -798,6 +801,20 @@ class ESPHomeClient(BaseBleakClient):
             latency,
             timeout,
         )
+
+    @api_error_as_bleak_error
+    async def get_rssi(self) -> int | None:
+        """
+        Return the RSSI of the open connection in dBm.
+
+        Returns ``None`` when the controller has no reading or the proxy
+        firmware does not advertise the ``RSSI_READING`` feature flag.
+        """
+        if not self._feature_flags & BluetoothProxyFeature.RSSI_READING.value:
+            return None
+        self._raise_if_not_connected()
+        rssi = await self._client.bluetooth_device_read_rssi(self._address_as_int)
+        return None if rssi == RSSI_NOT_AVAILABLE else rssi
 
     @api_error_as_bleak_error
     async def read_gatt_char(
