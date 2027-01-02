@@ -2275,3 +2275,246 @@ async def test_connect_error_response_clears_the_timeout_streak(
 
     # Back to one: the streak was cleared by the error response.
     assert device.async_note_connect_timeout(address) == 1
+
+
+@pytest.mark.asyncio
+async def test_connect_timeout_disconnects_stale_session_and_retries_once(
+    bleak_pair: tuple[BleakClient, ESPHomeClient],
+    esphome_bluetooth_gatt_services: ESPHomeBluetoothGATTServices,
+) -> None:
+    """A refused connect clears the stale session and retries once."""
+    bleak_client, client = bleak_pair
+    order: list[str] = []
+
+    async def _disconnect(address: int) -> None:
+        order.append("disconnect")
+
+    async def _connect(*args: Any, **kwargs: Any) -> Mock:
+        order.append("connect")
+        if len(order) == 1:
+            raise TimeoutAPIError("Timeout waiting for connect response")
+        return Mock()
+
+    with (
+        patch.object(
+            client._client, "bluetooth_device_connect", side_effect=_connect
+        ) as mock_connect,
+        patch.object(
+            client._client,
+            "bluetooth_device_disconnect",
+            side_effect=_disconnect,
+        ) as mock_disconnect,
+        patch.object(
+            client._client,
+            "bluetooth_gatt_get_services",
+            return_value=esphome_bluetooth_gatt_services,
+        ),
+    ):
+        task = asyncio.create_task(bleak_client.connect(dangerous_use_bleak_cache=True))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        mock_connect.call_args_list[-1][0][1](True, 23, 0)
+        await task
+
+    assert order == ["connect", "disconnect", "connect"]
+    mock_disconnect.assert_awaited_once_with(client._address_as_int)
+    assert client.is_connected
+
+
+@pytest.mark.asyncio
+async def test_connect_timeout_retry_is_bounded_to_one(
+    bleak_pair: tuple[BleakClient, ESPHomeClient],
+) -> None:
+    """A second timeout propagates without another recovery attempt."""
+    bleak_client, client = bleak_pair
+    with (
+        patch.object(
+            client._client,
+            "bluetooth_device_connect",
+            side_effect=TimeoutAPIError("Timeout waiting for connect response"),
+        ) as mock_connect,
+        patch.object(
+            client._client, "bluetooth_device_disconnect", new=AsyncMock()
+        ) as mock_disconnect,
+        pytest.raises(TimeoutError),
+    ):
+        await bleak_client.connect(dangerous_use_bleak_cache=True)
+
+    assert mock_connect.await_count == 2
+    mock_disconnect.assert_awaited_once_with(client._address_as_int)
+
+
+@pytest.mark.asyncio
+async def test_connect_timeout_disconnect_failure_raises_original(
+    bleak_pair: tuple[BleakClient, ESPHomeClient],
+) -> None:
+    """If clearing the stale session fails, the timeout is not masked."""
+    bleak_client, client = bleak_pair
+    with (
+        patch.object(
+            client._client,
+            "bluetooth_device_connect",
+            side_effect=TimeoutAPIError("Timeout waiting for connect response"),
+        ) as mock_connect,
+        patch.object(
+            client._client,
+            "bluetooth_device_disconnect",
+            new=AsyncMock(side_effect=APIConnectionError("proxy gone")),
+        ),
+        pytest.raises(TimeoutError, match="Timeout waiting"),
+    ):
+        await bleak_client.connect(dangerous_use_bleak_cache=True)
+
+    assert mock_connect.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_connect_non_timeout_error_does_not_recover(
+    bleak_pair: tuple[BleakClient, ESPHomeClient],
+) -> None:
+    """Only an unanswered connect triggers stale-session recovery."""
+    bleak_client, client = bleak_pair
+    with (
+        patch.object(
+            client._client,
+            "bluetooth_device_connect",
+            side_effect=APIConnectionError("proxy gone"),
+        ) as mock_connect,
+        patch.object(
+            client._client, "bluetooth_device_disconnect", new=AsyncMock()
+        ) as mock_disconnect,
+        pytest.raises(BleakError, match="proxy gone"),
+    ):
+        await bleak_client.connect(dangerous_use_bleak_cache=True)
+
+    assert mock_connect.await_count == 1
+    mock_disconnect.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_connect_timeout_skips_recovery_when_other_client_tracked(
+    bleak_pair: tuple[BleakClient, ESPHomeClient],
+) -> None:
+    """A different same-process owner must not be disconnected."""
+    bleak_client, client = bleak_pair
+    other_callback = Mock()
+    client._bluetooth_device._tracked_clients[client._address_as_int] = other_callback
+    with (
+        patch.object(
+            client._client,
+            "bluetooth_device_connect",
+            side_effect=TimeoutAPIError("Timeout waiting for connect response"),
+        ) as mock_connect,
+        patch.object(
+            client._client, "bluetooth_device_disconnect", new=AsyncMock()
+        ) as mock_disconnect,
+        pytest.raises(TimeoutError, match="Timeout waiting"),
+    ):
+        await bleak_client.connect(dangerous_use_bleak_cache=True)
+
+    assert mock_connect.await_count == 1
+    mock_disconnect.assert_not_awaited()
+    assert (
+        client._bluetooth_device._tracked_clients[client._address_as_int]
+        is other_callback
+    )
+
+
+@pytest.mark.asyncio
+async def test_connect_timeout_skips_recovery_when_self_connected(
+    bleak_pair: tuple[BleakClient, ESPHomeClient],
+) -> None:
+    """An already-connected client must not disconnect its own session."""
+    bleak_client, client = bleak_pair
+    client._is_connected = True
+    with (
+        patch.object(
+            client._client,
+            "bluetooth_device_connect",
+            side_effect=TimeoutAPIError("Timeout waiting for connect response"),
+        ) as mock_connect,
+        patch.object(
+            client._client, "bluetooth_device_disconnect", new=AsyncMock()
+        ) as mock_disconnect,
+        pytest.raises(TimeoutError, match="Timeout waiting"),
+    ):
+        await bleak_client.connect(dangerous_use_bleak_cache=True)
+
+    assert mock_connect.await_count == 1
+    mock_disconnect.assert_not_awaited()
+    assert client.is_connected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing_setup", ["pair", "discovery"])
+async def test_setup_timeout_does_not_trigger_recovery(
+    bleak_pair: tuple[BleakClient, ESPHomeClient],
+    failing_setup: str,
+) -> None:
+    """Pairing/discovery timeouts are not unanswered-connect timeouts."""
+    _bleak_client, client = bleak_pair
+    setup_patch = (
+        patch.object(
+            client,
+            "_pair",
+            new=AsyncMock(
+                side_effect=TimeoutAPIError("Timeout waiting for pair response")
+            ),
+        )
+        if failing_setup == "pair"
+        else patch.object(
+            client,
+            "_get_services",
+            new=AsyncMock(side_effect=TimeoutAPIError("Timeout waiting for services")),
+        )
+    )
+    with (
+        patch.object(
+            client._client, "bluetooth_device_connect", return_value=Mock()
+        ) as mock_connect,
+        patch.object(
+            client._client, "bluetooth_device_disconnect", new=AsyncMock()
+        ) as mock_disconnect,
+        setup_patch,
+    ):
+        task = asyncio.create_task(client.connect(pair=failing_setup == "pair"))
+        await asyncio.sleep(0)
+        mock_connect.call_args_list[0][0][1](True, 23, 0)
+        with pytest.raises(TimeoutError, match="Timeout waiting"):
+            await task
+
+    assert mock_connect.await_count == 1
+    mock_disconnect.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_connect_timeout_disconnect_timeout_raises_original(
+    bleak_pair: tuple[BleakClient, ESPHomeClient],
+) -> None:
+    """A recovery disconnect that itself times out does not mask/retry."""
+    bleak_client, client = bleak_pair
+
+    async def _hanging_disconnect(address: int) -> None:
+        await asyncio.sleep(1)
+
+    with (
+        patch(
+            "bleak_esphome.backend.client.DISCONNECT_TIMEOUT",
+            0.01,
+        ),
+        patch.object(
+            client._client,
+            "bluetooth_device_connect",
+            side_effect=TimeoutAPIError("Timeout waiting for connect response"),
+        ) as mock_connect,
+        patch.object(
+            client._client,
+            "bluetooth_device_disconnect",
+            side_effect=_hanging_disconnect,
+        ) as mock_disconnect,
+        pytest.raises(TimeoutError, match="Timeout waiting"),
+    ):
+        await bleak_client.connect(dangerous_use_bleak_cache=True)
+
+    assert mock_connect.await_count == 1
+    mock_disconnect.assert_awaited_once_with(client._address_as_int)
