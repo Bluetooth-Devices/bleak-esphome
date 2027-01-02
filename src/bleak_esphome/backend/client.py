@@ -74,6 +74,11 @@ DEFAULT_MAX_WRITE_WITHOUT_RESPONSE = DEFAULT_MTU - GATT_HEADER_SIZE
 
 _LOGGER = logging.getLogger(__name__)
 
+
+class _ConnectResponseTimeout(TimeoutAPIError):
+    """A connect request the proxy never answered; recovery may retry."""
+
+
 _ESPHomeClient = TypeVar("_ESPHomeClient", bound="ESPHomeClient")
 _R = TypeVar("_R")
 _P = ParamSpec("_P")
@@ -453,6 +458,53 @@ class ESPHomeClient(BaseBleakClient):
             self._device_info.name,
         )
 
+    async def _async_recover_stale_session(self) -> bool:
+        """
+        Clear a possible stale proxy session for this address.
+
+        A proxy still holding a session from a previous owner ignores
+        new connect requests for the address, which surfaces here only
+        as a connect timeout. Disconnecting the address and waiting
+        for that to complete lets one retry reach a clean slot. The
+        disconnect is bounded and best effort: on failure the caller
+        re-raises the original timeout instead of masking it.
+
+        Same-process guard: if another tracked client in this process
+        owns the address, or this client is itself connected, the
+        session is not stale from our point of view and must not be
+        disconnected; recovery is skipped and the caller re-raises.
+        """
+        tracked = self._bluetooth_device._tracked_clients.get(self._address_as_int)
+        if self._is_connected or (
+            tracked is not None and tracked != self._async_ble_device_disconnected
+        ):
+            _LOGGER.debug(
+                "%s: Connect timed out but the address is owned by a "
+                "client in this process, skipping stale session recovery",
+                self._description,
+            )
+            return False
+        _LOGGER.debug(
+            "%s: Connect timed out, disconnecting to clear any stale "
+            "proxy session before one retry",
+            self._description,
+        )
+        try:
+            await asyncio.wait_for(
+                self._client.bluetooth_device_disconnect(self._address_as_int),
+                DISCONNECT_TIMEOUT,
+            )
+        except Exception as exc:  # pylint: disable=broad-except
+            _LOGGER.warning(
+                "%s: Failed to clear stale proxy session, not retrying: %s",
+                self._description,
+                exc,
+            )
+            return False
+        self._async_ble_device_disconnected()
+        await self._settle_slot("stale session recovery", CONNECT_FREE_SLOT_TIMEOUT)
+        return True
+
     @api_error_as_bleak_error
     async def connect(
         self, pair: bool, dangerous_use_bleak_cache: bool = False, **kwargs: Any
@@ -473,6 +525,27 @@ class ESPHomeClient(BaseBleakClient):
                     passed to the constructor.
 
         """
+        try:
+            await self._connect_once(pair, dangerous_use_bleak_cache, **kwargs)
+        except _ConnectResponseTimeout:
+            # The only timeout raised from the attempt is the one for a
+            # connect response that never arrived; the free-slot wait
+            # has already completed inside it. That is also how a
+            # proxy holding a stale session for this address refuses
+            # the request, so clear it and retry exactly once.
+            if not await self._async_recover_stale_session():
+                self._async_note_connect_timeout()
+                raise
+            try:
+                await self._connect_once(pair, dangerous_use_bleak_cache, **kwargs)
+            except _ConnectResponseTimeout:
+                self._async_note_connect_timeout()
+                raise
+
+    async def _connect_once(
+        self, pair: bool, dangerous_use_bleak_cache: bool = False, **kwargs: Any
+    ) -> None:
+        """Run a single connect attempt; see ``connect`` for arguments."""
         await self._wait_for_free_connection_slot(CONNECT_FREE_SLOT_TIMEOUT)
         cache = self._cache
 
@@ -510,18 +583,23 @@ class ESPHomeClient(BaseBleakClient):
                     self._raise_if_spurious_cancellation()
                     raise
                 except Exception as ex:
-                    if isinstance(ex, TimeoutAPIError):
-                        # The only timeout raised from here is the one for a
-                        # connect response that never arrived; the free-slot
-                        # wait has already completed above.
-                        self._async_note_connect_timeout()
                     # The connect call's error is preferred over a stored
                     # future error as it is more descriptive.
                     self._normalize_connect_future(
                         connected_future,
                         f"Unhandled exception in connect call: {ex}",
                     )
-                    settle_needed = self._abandon_connect_attempt()
+                    # A timeout while this client is already connected
+                    # must not abandon (and thereby release) its own
+                    # live session; recovery's same-process guard
+                    # will skip the disconnect and re-raise.
+                    settle_needed = (
+                        False
+                        if isinstance(ex, TimeoutAPIError) and self._is_connected
+                        else self._abandon_connect_attempt()
+                    )
+                    if isinstance(ex, TimeoutAPIError):
+                        raise _ConnectResponseTimeout(str(ex)) from ex
                     raise
                 except BaseException:
                     # True BaseExceptions bypass the outer settle; still
